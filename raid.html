@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MALS レイドモード（構想中・MVP）</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
+<style>
+    body { font-family: 'Hiragino Kaku Gothic ProN', 'Yu Gothic', sans-serif; background: #f8fafc; }
+    .raid-canvas { touch-action: none; cursor: crosshair; }
+    /* 【②対応】スマートフォンの狭い画面幅では、横幅に合わせて記述欄が極端に低くなってしまうため、
+       縦横比をより縦長にして書き込みやすい高さを確保する。手書きの座標は表示サイズに応じて
+       都度スケーリングして記録・再生しているため、比率を変えても内容の読み込み・表示には影響しない。 */
+    @media (max-width: 640px) {
+        #raid-own-canvas { aspect-ratio: 4 / 5 !important; }
+        #raid-final-answer-canvas { aspect-ratio: 3 / 2 !important; }
+    }
+</style>
+</head>
+<body class="min-h-screen">
+
+    <!-- ============================================================
+         【レイドモード】構想段階のMVP実装。
+         最大3名（1名でも可）で1つの記述式問題に挑む共同解答モード。
+         ・キャンバス（手書き）は「個別キャンバス＋閲覧共有」方式（案B）
+           →自分のキャンバスだけに書き込み、チームメンバーの様子は
+             一定間隔で更新される「線の座標データ」を受け取って再描画する
+             （ストローク単位のリアルタイム同期ではない、簡易な方式）
+         ・採点はAIを使わず、事前に教員が登録した「最終解答」との
+           完全一致判定のみで行う（途中式・キャンバスは採点対象外）
+         ・Firebase Storageは使用しない（2026年2月よりBlazeプラン必須となったため）。
+           代わりに、手書きの内容は「線の座標データ（数値の配列）」として
+           MALS本体とは別のFirebaseプロジェクト（レイド専用・Sparkプランのまま利用可）の
+           Realtime Databaseに保存する。MALS本体の接続・データには一切触れないため、
+           レイドモードの不具合がMALS本体の動作に影響することはない。
+         ・MALS本体からの引き継ぎ情報（localStorage）が無い場合は起動できない
+           （このファイル単体でのログイン機能は持たない＝コード重複を避けるため）
+         ============================================================ -->
+
+    <div class="max-w-3xl mx-auto p-4 sm:p-6">
+
+        <div class="flex items-center gap-3 mb-6">
+            <div class="w-11 h-11 bg-gradient-to-br from-violet-600 to-indigo-700 text-white rounded-2xl flex items-center justify-center text-xl shadow-md"><i class="fa-solid fa-swords"></i></div>
+            <div>
+                <h1 class="text-lg font-bold text-slate-800">MALS レイドモード <span class="text-[10px] font-bold text-violet-600 bg-violet-50 border border-violet-200 rounded-full px-2 py-0.5 ml-1">構想中・MVP</span></h1>
+                <p id="raid-header-sub" class="text-[11px] text-slate-400">読み込み中…</p>
+            </div>
+        </div>
+
+        <!-- 引き継ぎ情報が無い場合のエラー画面 -->
+        <div id="raid-screen-no-handoff" class="hidden bg-white rounded-3xl border border-slate-200 shadow-sm p-8 text-center space-y-3">
+            <div class="text-4xl text-slate-300"><i class="fa-solid fa-triangle-exclamation"></i></div>
+            <h2 class="text-base font-bold text-slate-700">MALS本体からアクセスしてください</h2>
+            <p class="text-[12px] text-slate-400 leading-relaxed">このページは、MALS本体にログインした状態で「レイドモード」ボタンから開く必要があります。このページを直接開いた場合、生徒情報を引き継げないため利用できません。</p>
+        </div>
+
+        <!-- Firebase接続エラー -->
+        <div id="raid-screen-connect-error" class="hidden bg-white rounded-3xl border border-slate-200 shadow-sm p-8 text-center space-y-3">
+            <div class="text-4xl text-slate-300"><i class="fa-solid fa-plug-circle-xmark"></i></div>
+            <h2 class="text-base font-bold text-slate-700">Firebaseへの接続に失敗しました</h2>
+            <p class="text-[12px] text-slate-400 leading-relaxed">MALS本体で再度Firebaseに接続してから、レイドモードを開き直してください。</p>
+        </div>
+
+        <!-- メニュー：作成 or 参加 -->
+        <div id="raid-screen-menu" class="hidden space-y-6">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                <button onclick="showRaidCreateForm()" class="text-left bg-white p-6 rounded-3xl border-2 border-slate-200 hover:border-violet-400 shadow-sm hover:shadow-lg transition-all">
+                    <div class="w-12 h-12 bg-violet-100 text-violet-600 rounded-2xl flex items-center justify-center text-xl mb-3"><i class="fa-solid fa-plus"></i></div>
+                    <h3 class="text-base font-bold text-slate-800">レイドを作成</h3>
+                    <p class="text-[12px] text-slate-400 mt-1">問題を選んで、最大2人まで仲間を招待しよう</p>
+                </button>
+                <button onclick="showRaidJoinForm()" class="text-left bg-white p-6 rounded-3xl border-2 border-slate-200 hover:border-indigo-400 shadow-sm hover:shadow-lg transition-all">
+                    <div class="w-12 h-12 bg-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center text-xl mb-3"><i class="fa-solid fa-right-to-bracket"></i></div>
+                    <h3 class="text-base font-bold text-slate-800">レイドに参加</h3>
+                    <p class="text-[12px] text-slate-400 mt-1">仲間から聞いたルームコードを入力しよう</p>
+                </button>
+            </div>
+            <p class="text-[11px] text-slate-300 text-center">1人でも挑戦できます（その場合は作成後すぐに始められます）</p>
+        </div>
+
+        <!-- 作成フォーム -->
+        <div id="raid-screen-create" class="hidden space-y-5">
+            <button onclick="showRaidScreen('menu')" class="text-[11px] font-bold text-slate-400 hover:text-slate-600 flex items-center gap-1"><i class="fa-solid fa-arrow-left"></i>戻る</button>
+            <h2 class="text-lg font-bold text-slate-800 text-center">レイドの作成</h2>
+            <div class="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
+                <div>
+                    <label class="block text-[11px] font-bold text-slate-400 uppercase mb-1.5">挑戦する問題</label>
+                    <select id="raid-create-problem-select" class="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold focus:outline-none focus:border-violet-400"></select>
+                </div>
+                <p id="raid-create-error" class="hidden text-center text-[12px] text-rose-500 font-bold"></p>
+                <button onclick="createRaidRoom()" id="raid-create-btn" class="w-full bg-violet-600 hover:bg-violet-700 text-white font-bold py-3.5 rounded-xl text-base transition shadow-md"><i class="fa-solid fa-swords mr-1.5"></i>この問題でレイドを作る</button>
+            </div>
+        </div>
+
+        <!-- 参加フォーム -->
+        <div id="raid-screen-join" class="hidden space-y-5">
+            <button onclick="showRaidScreen('menu')" class="text-[11px] font-bold text-slate-400 hover:text-slate-600 flex items-center gap-1"><i class="fa-solid fa-arrow-left"></i>戻る</button>
+            <h2 class="text-lg font-bold text-slate-800 text-center">レイドに参加</h2>
+            <div class="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
+                <div>
+                    <label class="block text-[11px] font-bold text-slate-400 uppercase mb-1.5">ルームコード（4桁）</label>
+                    <input type="text" id="raid-join-code-input" inputmode="numeric" pattern="[0-9]*" maxlength="4" class="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl text-center text-3xl font-bold tracking-[0.3em] font-mono focus:outline-none focus:border-indigo-400" placeholder="0000">
+                </div>
+                <p id="raid-join-error" class="hidden text-center text-[12px] text-rose-500 font-bold"></p>
+                <button onclick="joinRaidRoom()" id="raid-join-btn" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3.5 rounded-xl text-base transition shadow-md">参加する</button>
+            </div>
+        </div>
+
+        <!-- ワークスペース：問題・自分のキャンバス・仲間のキャンバス・最終解答 -->
+        <div id="raid-screen-workspace" class="hidden space-y-4">
+            <div class="flex items-center justify-between bg-white rounded-2xl border border-slate-200 shadow-sm px-4 py-2.5">
+                <span class="text-[11px] font-bold text-slate-400"><i class="fa-solid fa-hashtag mr-1"></i>ルーム <span id="raid-workspace-code" class="font-mono">----</span></span>
+                <div id="raid-workspace-participants" class="flex items-center gap-1.5"></div>
+            </div>
+
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
+                <p class="text-[11px] font-bold text-slate-400 uppercase mb-1.5">問題</p>
+                <div id="raid-problem-text" class="text-sm text-slate-800 leading-relaxed"></div>
+            </div>
+
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
+                <div class="flex items-center justify-between mb-2">
+                    <p class="text-[11px] font-bold text-slate-400 uppercase"><i class="fa-solid fa-pen mr-1"></i>自分の記述欄（採点対象外・振り返り用）</p>
+                    <button onclick="clearRaidCanvas()" class="text-[11px] font-bold text-slate-400 hover:text-rose-500"><i class="fa-solid fa-eraser mr-1"></i>消す</button>
+                </div>
+                <canvas id="raid-own-canvas" width="600" height="450" class="raid-canvas raid-main-canvas w-full bg-slate-50 border border-slate-200 rounded-xl" style="aspect-ratio: 600/450; height:auto;"></canvas>
+                <p class="text-[10px] text-slate-300 mt-1.5">この記述欄は自動で保存され、後で自分や先生が見返せます。採点には使われません。</p>
+            </div>
+
+            <div id="raid-teammates-canvas-area" class="hidden bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
+                <p class="text-[11px] font-bold text-slate-400 uppercase mb-2"><i class="fa-solid fa-users mr-1"></i>仲間の記述欄（数秒おきに自動更新・タップで拡大）</p>
+                <div id="raid-teammates-canvas-list" class="grid grid-cols-2 sm:grid-cols-3 gap-3"></div>
+            </div>
+
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
+                <div class="flex items-center justify-between">
+                    <p class="text-[11px] font-bold text-slate-400 uppercase">最終解答（手書き）</p>
+                    <button onclick="clearRaidFinalAnswerCanvas()" class="text-[11px] font-bold text-slate-400 hover:text-rose-500"><i class="fa-solid fa-eraser mr-1"></i>書き直す</button>
+                </div>
+                <canvas id="raid-final-answer-canvas" width="600" height="280" class="raid-canvas raid-main-canvas w-full bg-slate-50 border border-slate-200 rounded-xl" style="aspect-ratio: 600/280; height:auto;"></canvas>
+                <button onclick="submitRaidAnswer()" id="raid-submit-btn" class="w-full bg-violet-600 hover:bg-violet-700 text-white font-bold py-3.5 rounded-xl text-base transition shadow-md">送信</button>
+                <p class="text-[10px] text-slate-300 text-center">送信後は取り消せません。正解・不正解は先生が内容を確認してから判定します（自動採点ではありません）。チーム全員が同じ画面から送信できますが、最初に送信した内容が採用されます。</p>
+            </div>
+
+            <button onclick="leaveRaidRoom()" class="w-full text-center text-[11px] text-slate-300 hover:text-slate-500 font-bold py-2">レイドを離れる</button>
+        </div>
+
+        <!-- 【③対応】仲間の記述欄の拡大表示モーダル -->
+        <div id="raid-teammate-canvas-modal" class="hidden fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
+            <div class="bg-white rounded-3xl shadow-xl max-w-lg w-full">
+                <div class="p-4 border-b border-slate-100 flex items-center justify-between">
+                    <p id="raid-teammate-modal-name" class="text-sm font-bold text-slate-800">---</p>
+                    <button onclick="closeRaidTeammateCanvasModal()" class="text-slate-400 hover:text-slate-600 text-xl"><i class="fa-solid fa-xmark"></i></button>
+                </div>
+                <div class="p-4">
+                    <canvas id="raid-teammate-modal-canvas" width="600" height="450" class="w-full bg-slate-50 border border-slate-200 rounded-xl" style="aspect-ratio: 600/450;"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <!-- 【①対応】自分は送信済みだが、他の仲間の送信をまだ待っている状態の画面 -->
+        <div id="raid-screen-waiting" class="hidden space-y-5 text-center">
+            <div class="text-6xl">⏳</div>
+            <h2 class="text-xl font-bold text-slate-800">あなたの解答は送信されました</h2>
+            <p class="text-[12px] text-slate-400">全員が送信し終えるまで、このルームは終了しません。他のメンバーの送信をお待ちください。</p>
+            <div class="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm">
+                <p id="raid-waiting-count" class="text-sm font-bold text-slate-600 mb-3">0 / 0 人が送信済み</p>
+                <div id="raid-waiting-player-list" class="flex flex-wrap justify-center gap-2"></div>
+            </div>
+        </div>
+
+        <!-- 結果画面 -->
+        <div id="raid-screen-result" class="hidden space-y-5 text-center">
+            <div class="text-6xl">📮</div>
+            <h2 class="text-xl font-bold text-slate-800">送信しました！</h2>
+            <div class="bg-amber-50 border border-amber-200 p-6 rounded-3xl space-y-1">
+                <p class="text-[11px] font-bold text-amber-500 uppercase">採点状況</p>
+                <p class="text-lg font-bold text-amber-700"><i class="fa-solid fa-hourglass-half mr-1.5"></i>先生の確認待ちです</p>
+            </div>
+            <p class="text-[12px] text-slate-400">最終解答の正解・不正解は、先生が手書き内容を確認してから判定します（自動採点ではありません）。判定結果とコメントは、MALS本体の「マイレイド」から後日確認できます。</p>
+            <button onclick="showRaidScreen('menu')" class="w-full bg-slate-800 hover:bg-slate-950 text-white font-bold py-3.5 rounded-xl text-base transition shadow-md">メニューに戻る</button>
+        </div>
+
+    </div>
+
+<script>
+    // ============================================================
+    // 【レイドモード】状態変数
+    // ============================================================
+    let raidHandoff = null;          // MALS本体から引き継いだ生徒・クラス情報
+    let raidDbRef = null;            // MALS本体プロジェクトへの接続（生徒・問題・提出メタ情報）
+    let raidImageDbRef = null;       // レイド専用プロジェクトへの接続（手書きの座標データのみ）
+    let raidProblemsPool = {};
+    let raidCurrentRoomId = null;
+    let raidRoomRef = null;
+    let raidRoomData = null;
+    // raidWorkCanvas / raidFinalAnswerCanvas（キャンバスコントローラー）は下部で宣言
+    let raidStrokeSyncTimer = null;
+    let raidTeammatesRefreshTimer = null;
+    let raidTeammateStrokesCache = {}; // 拡大表示モーダル用：直近取得した仲間の記述データ {studentId: strokes}
+    let raidSubmitted = false;
+
+    document.addEventListener('DOMContentLoaded', initRaid);
+
+    async function initRaid() {
+        // 【設計メモ】このファイル単体ではログイン機能を持たない（コード重複を避けるため）。
+        // MALS本体がlocalStorageへ書き込んだ引き継ぎ情報だけを頼りに動作する。
+        const raw = localStorage.getItem('mals_raid_handoff');
+        if (!raw) { showRaidScreen('no-handoff'); return; }
+        try {
+            raidHandoff = JSON.parse(raw);
+        } catch (e) {
+            showRaidScreen('no-handoff'); return;
+        }
+        if (!raidHandoff.studentId || !raidHandoff.classId || !raidHandoff.firebaseConfig) {
+            showRaidScreen('no-handoff'); return;
+        }
+        // 引き継ぎ情報が古すぎる場合（1時間以上前）は念のため無効とする
+        if (Date.now() - (raidHandoff.handoffAt || 0) > 60 * 60 * 1000) {
+            showRaidScreen('no-handoff'); return;
+        }
+
+        document.getElementById('raid-header-sub').innerText = `${raidHandoff.className || 'クラス'} ／ ${raidHandoff.studentName}さん`;
+
+        try {
+            if (firebase.apps.length === 0) {
+                firebase.initializeApp(raidHandoff.firebaseConfig);
+            }
+            await firebase.auth().signInAnonymously();
+            raidDbRef = firebase.database().ref('mals_v6_system');
+        } catch (e) {
+            console.error(e);
+            showRaidScreen('connect-error');
+            return;
+        }
+
+        await loadRaidProblems();
+        await connectRaidImageProject();
+        showRaidScreen('menu');
+    }
+
+    async function loadRaidProblems() {
+        try {
+            const snap = await raidDbRef.child('classData').child(raidHandoff.classId).child('raidProblems').once('value');
+            raidProblemsPool = snap.val() || {};
+        } catch (e) {
+            console.warn('レイド問題の読み込みに失敗しました。', e);
+            raidProblemsPool = {};
+        }
+    }
+
+    // 【別プロジェクト対応】MALS本体（raidSettings）に保存されている接続情報を使い、
+    // レイド専用プロジェクトへ名前付きの別アプリインスタンスとして接続する。
+    // ここが失敗しても、MALS本体プロジェクトへの接続（raidDbRef）には一切影響しない。
+    async function connectRaidImageProject() {
+        try {
+            const snap = await raidDbRef.child('classData').child(raidHandoff.classId).child('raidSettings').child('imageProjectConfig').once('value');
+            const config = snap.val();
+            if (!config || !config.projectId) {
+                console.warn('レイド専用プロジェクトが未接続です（先生に「レイドモード設定」タブでの接続をご確認ください）。');
+                raidImageDbRef = null;
+                return;
+            }
+            const existing = firebase.apps.find(a => a.name === 'raidImageApp');
+            const imageApp = existing || firebase.initializeApp(config, 'raidImageApp');
+            await firebase.auth(imageApp).signInAnonymously();
+            raidImageDbRef = firebase.database(imageApp).ref();
+        } catch (e) {
+            console.warn('レイド専用プロジェクトへの接続に失敗しました。記述欄の共有機能が使えない可能性があります。', e);
+            raidImageDbRef = null;
+        }
+    }
+
+    function showRaidScreen(name) {
+        ['no-handoff', 'connect-error', 'menu', 'create', 'join', 'workspace', 'waiting', 'result'].forEach(n => {
+            document.getElementById(`raid-screen-${n}`).classList.add('hidden');
+        });
+        document.getElementById(`raid-screen-${name}`).classList.remove('hidden');
+    }
+
+    function showRaidCreateForm() {
+        const select = document.getElementById('raid-create-problem-select');
+        const ids = Object.keys(raidProblemsPool);
+        if (ids.length === 0) {
+            select.innerHTML = `<option value="">利用できる問題がありません（先生に確認してください）</option>`;
+        } else {
+            select.innerHTML = ids.map(id => `<option value="${id}">${escapeRaidHtml(raidProblemsPool[id].question).replace(/<[^>]+>/g, '').slice(0, 50)}</option>`).join('');
+        }
+        document.getElementById('raid-create-error').classList.add('hidden');
+        showRaidScreen('create');
+    }
+
+    function showRaidJoinForm() {
+        document.getElementById('raid-join-code-input').value = '';
+        document.getElementById('raid-join-error').classList.add('hidden');
+        showRaidScreen('join');
+    }
+
+    // HTMLエスケープ（MALS本体と同じ考え方：$...$の数式はそのまま残し、< > & のみ変換する）
+    function escapeRaidHtml(text) {
+        return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function triggerRaidMathRendering() {
+        setTimeout(() => {
+            if (window.renderMathInElement) {
+                window.renderMathInElement(document.body, {
+                    delimiters: [{ left: "$$", right: "$$", display: true }, { left: "$", right: "$", display: false }],
+                    throwOnError: false
+                });
+            }
+        }, 30);
+    }
+
+    async function generateUniqueRaidRoomCode() {
+        for (let attempt = 0; attempt < 8; attempt++) {
+            const code = String(Math.floor(1000 + Math.random() * 9000));
+            const snap = await raidDbRef.child('classData').child(raidHandoff.classId).child('raidRooms').child(code).once('value');
+            if (!snap.exists()) return code;
+        }
+        return String(Math.floor(1000 + Math.random() * 9000));
+    }
+
+    async function createRaidRoom() {
+        const problemId = document.getElementById('raid-create-problem-select').value;
+        const errorMsg = document.getElementById('raid-create-error');
+        errorMsg.classList.add('hidden');
+        if (!problemId) { errorMsg.innerText = "問題を選択してください。"; errorMsg.classList.remove('hidden'); return; }
+
+        const btn = document.getElementById('raid-create-btn');
+        btn.disabled = true; btn.innerText = "作成中…";
+        try {
+            const roomId = await generateUniqueRaidRoomCode();
+            const roomData = {
+                roomId, problemId,
+                hostStudentId: raidHandoff.studentId,
+                hostName: raidHandoff.studentName,
+                createdAt: Date.now(),
+                status: 'active',
+                participants: {
+                    [raidHandoff.studentId]: { name: raidHandoff.studentName, joinedAt: Date.now() }
+                }
+            };
+            await raidDbRef.child('classData').child(raidHandoff.classId).child('raidRooms').child(roomId).set(roomData);
+            enterRaidWorkspace(roomId);
+        } catch (e) {
+            console.error(e);
+            errorMsg.innerText = "レイドの作成に失敗しました。" + (e && e.message ? "（" + e.message + "）" : "");
+            errorMsg.classList.remove('hidden');
+        } finally {
+            btn.disabled = false; btn.innerText = "この問題でレイドを作る";
+        }
+    }
+
+    async function joinRaidRoom() {
+        const code = document.getElementById('raid-join-code-input').value.trim().replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
+        const errorMsg = document.getElementById('raid-join-error');
+        errorMsg.classList.add('hidden');
+        if (code.length !== 4) { errorMsg.innerText = "4桁のルームコードを入力してください。"; errorMsg.classList.remove('hidden'); return; }
+
+        const btn = document.getElementById('raid-join-btn');
+        btn.disabled = true; btn.innerText = "参加中…";
+        try {
+            const snap = await raidDbRef.child('classData').child(raidHandoff.classId).child('raidRooms').child(code).once('value');
+            if (!snap.exists()) { errorMsg.innerText = "そのルームコードは見つかりませんでした。"; errorMsg.classList.remove('hidden'); return; }
+            const room = snap.val();
+            if (room.status !== 'active') { errorMsg.innerText = "このレイドは既に終了しています。"; errorMsg.classList.remove('hidden'); return; }
+            const currentCount = Object.keys(room.participants || {}).length;
+            if (!room.participants[raidHandoff.studentId] && currentCount >= 3) {
+                errorMsg.innerText = "このレイドは既に3人参加しています。"; errorMsg.classList.remove('hidden'); return;
+            }
+            await raidDbRef.child('classData').child(raidHandoff.classId).child('raidRooms').child(code).child('participants').child(raidHandoff.studentId).set({
+                name: raidHandoff.studentName, joinedAt: Date.now()
+            });
+            enterRaidWorkspace(code);
+        } catch (e) {
+            console.error(e);
+            errorMsg.innerText = "参加に失敗しました。" + (e && e.message ? "（" + e.message + "）" : "");
+            errorMsg.classList.remove('hidden');
+        } finally {
+            btn.disabled = false; btn.innerText = "参加する";
+        }
+    }
+
+    function enterRaidWorkspace(roomId) {
+        raidCurrentRoomId = roomId;
+        raidSubmitted = false;
+        showRaidScreen('workspace');
+        document.getElementById('raid-workspace-code').innerText = roomId;
+        document.getElementById('raid-submit-btn').disabled = false;
+
+        initRaidCanvas();
+        listenToRaidRoom(roomId);
+        startRaidStrokeAutoSync();
+    }
+
+    function listenToRaidRoom(roomId) {
+        if (raidRoomRef) raidRoomRef.off();
+        raidRoomRef = raidDbRef.child('classData').child(raidHandoff.classId).child('raidRooms').child(roomId);
+        raidRoomRef.on('value', (snap) => {
+            if (!snap.exists()) return;
+            raidRoomData = snap.val();
+            renderRaidWorkspaceInfo();
+        });
+    }
+
+    function renderRaidWorkspaceInfo() {
+        if (!raidRoomData) return;
+        const problem = raidProblemsPool[raidRoomData.problemId];
+        document.getElementById('raid-problem-text').innerHTML = problem ? escapeRaidHtml(problem.question) : '（問題データを取得できませんでした）';
+        triggerRaidMathRendering();
+
+        const participants = Object.entries(raidRoomData.participants || {});
+        document.getElementById('raid-workspace-participants').innerHTML = participants.map(([id, p]) => `
+            <span class="px-2.5 py-1 rounded-full text-[11px] font-bold ${id === raidHandoff.studentId ? 'bg-violet-100 text-violet-700' : 'bg-slate-100 text-slate-500'}">${escapeRaidHtml(p.name)}</span>
+        `).join('');
+
+        // 仲間のキャンバス表示エリアの出し分け（1人だけなら非表示のまま）
+        const teammates = participants.filter(([id]) => id !== raidHandoff.studentId);
+        const teammateArea = document.getElementById('raid-teammates-canvas-area');
+        if (teammates.length > 0) {
+            teammateArea.classList.remove('hidden');
+            renderRaidTeammateCanvases(teammates);
+        } else {
+            teammateArea.classList.add('hidden');
+        }
+
+        // 待機画面を表示中なら、他の参加者の送信状況をリアルタイムに更新する
+        const waitingScreen = document.getElementById('raid-screen-waiting');
+        if (waitingScreen && !waitingScreen.classList.contains('hidden')) {
+            renderRaidWaitingScreen();
+        }
+
+        // 既に他の参加者が提出済みなら、この画面にも結果を反映する
+        // （raidSubmittedというローカル変数だけに頼らず、結果画面が実際に表示されているかで判定する）
+        if (raidRoomData.status === 'submitted') {
+            const resultScreen = document.getElementById('raid-screen-result');
+            if (resultScreen.classList.contains('hidden')) {
+                raidSubmitted = true;
+                showRaidResult(raidRoomData.lastSubmission);
+            }
+        }
+    }
+
+    // 【案B：個別キャンバス＋閲覧共有】仲間のキャンバスは、レイド専用プロジェクトに保存されている
+    // 最新の「線の座標データ」を、数秒おきに再取得して自分のブラウザ上で再描画するだけの
+    // 簡易な方式にしている（ストローク単位のリアルタイム共有ではない）。
+    function renderRaidTeammateCanvases(teammates) {
+        const list = document.getElementById('raid-teammates-canvas-list');
+        list.innerHTML = teammates.map(([id, p]) => `
+            <button onclick="openRaidTeammateCanvasModal('${id}')" class="text-left">
+                <p class="text-[11px] font-bold text-slate-500 mb-1 truncate">${escapeRaidHtml(p.name)}</p>
+                <canvas id="raid-teammate-canvas-${id}" width="600" height="450" class="w-full bg-slate-50 border border-slate-200 rounded-xl pointer-events-none" style="aspect-ratio:600/450; max-height:110px; object-fit:contain;"></canvas>
+                <p class="text-[10px] text-violet-500 font-bold mt-1"><i class="fa-solid fa-up-right-and-down-left-from-center mr-1"></i>タップで拡大</p>
+            </button>
+        `).join('');
+        refreshRaidTeammateCanvasImages(teammates.map(([id]) => id));
+
+        if (raidTeammatesRefreshTimer) clearInterval(raidTeammatesRefreshTimer);
+        raidTeammatesRefreshTimer = setInterval(() => {
+            if (!raidRoomData) return;
+            const currentTeammates = Object.keys(raidRoomData.participants || {}).filter(id => id !== raidHandoff.studentId);
+            refreshRaidTeammateCanvasImages(currentTeammates);
+            // 拡大表示モーダルが開いている場合は、そちらも一緒に最新化する
+            const modal = document.getElementById('raid-teammate-canvas-modal');
+            if (modal && !modal.classList.contains('hidden') && raidOpenTeammateModalId) {
+                refreshRaidTeammateCanvasImages([raidOpenTeammateModalId]).then(() => {
+                    const strokes = raidTeammateStrokesCache[raidOpenTeammateModalId];
+                    if (strokes) replayStrokesOnRaidCanvas(document.getElementById('raid-teammate-modal-canvas'), strokes);
+                });
+            }
+        }, 4000);
+    }
+
+    // 【③対応】仲間の記述欄をタップした際に、拡大表示モーダルを開く
+    let raidOpenTeammateModalId = null;
+    function openRaidTeammateCanvasModal(teammateId) {
+        raidOpenTeammateModalId = teammateId;
+        const participant = raidRoomData && raidRoomData.participants ? raidRoomData.participants[teammateId] : null;
+        document.getElementById('raid-teammate-modal-name').innerText = participant ? participant.name : '記述欄';
+        const modalCanvas = document.getElementById('raid-teammate-modal-canvas');
+        const cachedStrokes = raidTeammateStrokesCache[teammateId];
+        if (cachedStrokes) replayStrokesOnRaidCanvas(modalCanvas, cachedStrokes);
+        document.getElementById('raid-teammate-canvas-modal').classList.remove('hidden');
+    }
+
+    function closeRaidTeammateCanvasModal() {
+        raidOpenTeammateModalId = null;
+        document.getElementById('raid-teammate-canvas-modal').classList.add('hidden');
+    }
+
+    async function refreshRaidTeammateCanvasImages(teammateIds) {
+        if (!raidImageDbRef) return; // レイド専用プロジェクト未接続時は何もしない（自分の記述には影響しない）
+        for (const id of teammateIds) {
+            const canvasEl = document.getElementById(`raid-teammate-canvas-${id}`);
+            if (!canvasEl) continue;
+            try {
+                // 【不具合修正】書き込み側（syncRaidStrokes）は .../work というサブパスに保存しているが、
+                // ここでの読み込みがそのサブパスを含めておらず、仲間の記述内容が
+                // 常に「見つからない」扱いになり、一切更新されない不具合があった。
+                const snap = await raidImageDbRef.child('raidStrokes').child(raidHandoff.classId).child(raidCurrentRoomId).child(id).child('work').once('value');
+                const strokes = snap.val();
+                if (strokes) {
+                    replayStrokesOnRaidCanvas(canvasEl, strokes);
+                    raidTeammateStrokesCache[id] = strokes; // 拡大表示モーダル用にキャッシュしておく
+                }
+            } catch (e) {
+                // まだ一度も保存されていない場合は想定内のため何もしない
+            }
+        }
+    }
+
+    // 【設計変更】キャンバスのサイズ（内部解像度）は、画面幅（PC/スマホ）や表示先
+    // （自分の記述欄／仲間のプレビュー／拡大モーダル／教員のレビュー画面／PDF）によって
+    // 異なる場合がある。座標データに「記録した際のサイズ」を含めておき、再生時に
+    // 実際の再生先canvasのサイズへ比例縮尺することで、サイズが食い違っても
+    // 正しく（欠けたり歪んだりせず）表示できるようにしている。
+    // data の形式: { w, h, strokes: [[{x,y},...], ...] }（旧形式=配列のみ、にも一応対応する）
+    function replayStrokesOnRaidCanvas(canvasEl, data) {
+        const ctx = canvasEl.getContext('2d');
+        ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+        ctx.strokeStyle = '#4338ca';
+        ctx.lineWidth = 2.5;
+        ctx.lineCap = 'round';
+
+        const isWrapped = data && !Array.isArray(data) && Array.isArray(data.strokes);
+        const strokes = isWrapped ? data.strokes : data;
+        const srcW = isWrapped && data.w ? data.w : canvasEl.width;
+        const srcH = isWrapped && data.h ? data.h : canvasEl.height;
+        const scaleX = canvasEl.width / srcW;
+        const scaleY = canvasEl.height / srcH;
+
+        (strokes || []).forEach(stroke => {
+            if (!stroke || stroke.length === 0) return;
+            ctx.beginPath();
+            ctx.moveTo(stroke[0].x * scaleX, stroke[0].y * scaleY);
+            stroke.forEach(pt => ctx.lineTo(pt.x * scaleX, pt.y * scaleY));
+            ctx.stroke();
+        });
+    }
+
+    // ============================================================
+    // キャンバス：描画しながら「線の座標」を記録する（MALS本体の図形描画タイプの
+    // 手書きロジックを踏襲しつつ、点の座標も同時に記録するよう拡張している）
+    // ============================================================
+    // 【不具合修正】以前はmousedown/touchstart等、マウス用とタッチ用のイベントを別々に
+    // 拾っていたが、Surfaceペンなどのスタイラス入力はどちらでも確実に拾えないことがあった。
+    // マウス・タッチ・ペンをすべて統一的に扱える「Pointer Events」に書き換えることで、
+    // Surfaceペン、Chromebookのタッチペン、iPadのタッチ操作など、機器を問わず
+    // 手書きできるようにしている。
+    // 【不具合修正】以前はmousedown/touchstart等、マウス用とタッチ用のイベントを別々に
+    // 拾っていたが、Surfaceペンなどのスタイラス入力はどちらでも確実に拾えないことがあった。
+    // マウス・タッチ・ペンをすべて統一的に扱える「Pointer Events」に書き換えている。
+    // 【案C対応】記述欄（作業用）と最終解答欄（手書き）の2つのキャンバスで使うため、
+    // 汎用の生成関数にしている。返り値のオブジェクトを通じて、それぞれのcanvasの
+    // 文脈（ctx）・ストローク配列（strokes）を個別に参照・操作できる。
+    function createRaidCanvasController(canvasId) {
+        const controller = { ctx: null, strokes: [] };
+        const originalCanvas = document.getElementById(canvasId);
+        if (!originalCanvas) return controller;
+
+        // 【不具合修正】以前は、この後で作る「まっさらなcanvas要素（freshCanvas）」に
+        // イベントリスナーを登録していたにもかかわらず、クリック位置の計算
+        // （getPos内のgetBoundingClientRect）とペンの捕捉（setPointerCapture）だけは
+        // 差し替え前の古いcanvas要素を参照したままになっていた。古い要素はDOMから
+        // 取り除かれているため、setPointerCaptureの呼び出しでエラーが発生し、
+        // その場で描画処理が止まってしまい、「ペンには反応する（＋カーソルは出る）のに
+        // 筆跡が一切残らない」という不具合につながっていた。
+        // 先にcanvas要素を差し替えてから、以降はすべてfreshCanvasを参照するようにする。
+        const freshCanvas = originalCanvas.cloneNode(true);
+        originalCanvas.parentNode.replaceChild(freshCanvas, originalCanvas);
+        controller.ctx = freshCanvas.getContext('2d');
+        controller.ctx.strokeStyle = '#4338ca';
+        controller.ctx.lineWidth = 2.5;
+        controller.ctx.lineCap = 'round';
+
+        let isDrawing = false;
+        let currentStroke = [];
+        let activePointerId = null;
+
+        const getPos = (e) => {
+            const rect = freshCanvas.getBoundingClientRect();
+            return { x: (e.clientX - rect.left) * (freshCanvas.width / rect.width), y: (e.clientY - rect.top) * (freshCanvas.height / rect.height) };
+        };
+        const start = (e) => {
+            // 複数の指・ペンが同時に触れた場合、最初の1本だけを描画対象にする
+            if (isDrawing) return;
+            isDrawing = true;
+            activePointerId = e.pointerId;
+            if (freshCanvas.setPointerCapture) freshCanvas.setPointerCapture(e.pointerId);
+            const p = getPos(e);
+            currentStroke = [p];
+            controller.ctx.beginPath();
+            controller.ctx.moveTo(p.x, p.y);
+            e.preventDefault();
+        };
+        const move = (e) => {
+            if (!isDrawing || e.pointerId !== activePointerId) return;
+            const p = getPos(e);
+            currentStroke.push(p);
+            controller.ctx.lineTo(p.x, p.y);
+            controller.ctx.stroke();
+            e.preventDefault();
+        };
+        const end = (e) => {
+            if (!isDrawing || (e && e.pointerId !== activePointerId)) return;
+            isDrawing = false;
+            activePointerId = null;
+            if (currentStroke.length > 1) controller.strokes.push(currentStroke);
+            currentStroke = [];
+        };
+
+        freshCanvas.style.touchAction = 'none'; // ブラウザ標準のスクロール・拡大操作と競合しないようにする
+        freshCanvas.addEventListener('pointerdown', start);
+        freshCanvas.addEventListener('pointermove', move);
+        freshCanvas.addEventListener('pointerup', end);
+        freshCanvas.addEventListener('pointercancel', end);
+        freshCanvas.addEventListener('pointerleave', end);
+
+        return controller;
+    }
+
+    let raidWorkCanvas = null;         // 記述欄（作業用・採点対象外）
+    let raidFinalAnswerCanvas = null;  // 最終解答欄（手書き・教員が確認して採点）
+
+    function initRaidCanvas() {
+        raidWorkCanvas = createRaidCanvasController('raid-own-canvas');
+        raidFinalAnswerCanvas = createRaidCanvasController('raid-final-answer-canvas');
+    }
+
+    function clearRaidCanvas() {
+        const canvas = document.getElementById('raid-own-canvas');
+        if (canvas && raidWorkCanvas && raidWorkCanvas.ctx) raidWorkCanvas.ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (raidWorkCanvas) raidWorkCanvas.strokes = [];
+    }
+
+    function clearRaidFinalAnswerCanvas() {
+        const canvas = document.getElementById('raid-final-answer-canvas');
+        if (canvas && raidFinalAnswerCanvas && raidFinalAnswerCanvas.ctx) raidFinalAnswerCanvas.ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (raidFinalAnswerCanvas) raidFinalAnswerCanvas.strokes = [];
+    }
+
+    // 数秒おきに、自分の記述内容（座標データ）をレイド専用プロジェクトへ同期する
+    // （作業用の記述欄のみ。最終解答欄は送信時にまとめて保存する）
+    function startRaidStrokeAutoSync() {
+        if (raidStrokeSyncTimer) clearInterval(raidStrokeSyncTimer);
+        raidStrokeSyncTimer = setInterval(syncRaidStrokes, 5000);
+    }
+
+    function syncRaidStrokes() {
+        if (raidSubmitted || !raidImageDbRef || !raidWorkCanvas) return;
+        const canvasEl = document.getElementById('raid-own-canvas');
+        const path = `raidStrokes/${raidHandoff.classId}/${raidCurrentRoomId}/${raidHandoff.studentId}/work`;
+        raidImageDbRef.child(path).set({ w: canvasEl.width, h: canvasEl.height, strokes: raidWorkCanvas.strokes })
+            .catch(e => console.warn('記述内容の自動同期に失敗しました。', e));
+    }
+
+    // ============================================================
+    // 【①対応】全員が送信し終えるまでルームを終了しないようにする
+    // ------------------------------------------------------------
+    // 以前は、誰か1人が送信した瞬間に部屋全体を「送信済み」にしていたため、
+    // まだ書いている途中の他のメンバーも強制的に結果待ち画面へ切り替わって
+    // しまっていた。これを、各自が個別に「自分は送信済み」を記録するだけに変え、
+    // 参加者全員が送信し終えたことを検知した時点で、初めて部屋全体を
+    // 「送信済み」として確定させる（このときの最終解答は、最後に送信した人の
+    // 内容を代表としてチームの提出物とする）。
+    // ============================================================
+    async function submitRaidAnswer() {
+        if (!raidFinalAnswerCanvas || raidFinalAnswerCanvas.strokes.length === 0) { alert("最終解答を手書きで入力してください。"); return; }
+        if (!confirm("この内容で送信します。送信後は取り消せません。よろしいですか？")) return;
+
+        const btn = document.getElementById('raid-submit-btn');
+        btn.disabled = true; btn.innerText = "送信中…";
+
+        try {
+            // 送信の瞬間の記述内容（作業用・最終解答の両方）をレイド専用プロジェクトへ保存する
+            if (raidImageDbRef) {
+                const workCanvasEl = document.getElementById('raid-own-canvas');
+                const finalCanvasEl = document.getElementById('raid-final-answer-canvas');
+                const basePath = `raidStrokes/${raidHandoff.classId}/${raidCurrentRoomId}/${raidHandoff.studentId}`;
+                await raidImageDbRef.child(`${basePath}/work`).set({ w: workCanvasEl.width, h: workCanvasEl.height, strokes: raidWorkCanvas.strokes });
+                await raidImageDbRef.child(`${basePath}/finalAnswer`).set({ w: finalCanvasEl.width, h: finalCanvasEl.height, strokes: raidFinalAnswerCanvas.strokes });
+            }
+
+            // 自分は送信済み、という状態だけを記録する（部屋全体はまだ終了させない）
+            const roomRef = raidDbRef.child('classData').child(raidHandoff.classId).child('raidRooms').child(raidCurrentRoomId);
+            await roomRef.child('participants').child(raidHandoff.studentId).update({ hasSubmitted: true, submittedAt: Date.now() });
+
+            raidSubmitted = true;
+            if (raidStrokeSyncTimer) { clearInterval(raidStrokeSyncTimer); raidStrokeSyncTimer = null; }
+
+            // 最新の参加者状況を読み直し、全員が送信済みかどうかを確認する
+            const freshSnap = await roomRef.once('value');
+            const freshRoom = freshSnap.val();
+            const allParticipants = Object.entries((freshRoom && freshRoom.participants) || {});
+            const allSubmitted = allParticipants.length > 0 && allParticipants.every(([, p]) => p.hasSubmitted === true);
+
+            if (allSubmitted) {
+                await finalizeRaidRoomSubmission(freshRoom);
+            } else {
+                showRaidScreen('waiting');
+                renderRaidWaitingScreen();
+            }
+        } catch (e) {
+            console.error(e);
+            alert("送信に失敗しました。通信状況を確認して、もう一度お試しください。\n\nエラー詳細: " + (e && e.message ? e.message : e));
+            btn.disabled = false; btn.innerText = "送信";
+        }
+    }
+
+    // 全員が送信し終えたことを検知した側が、部屋全体を「送信済み」として確定させる
+    async function finalizeRaidRoomSubmission(roomData) {
+        const participants = Object.entries(roomData.participants || {}).map(([id, p]) => ({ studentId: id, name: p.name }));
+        const submissionId = 'raid-sub-' + Date.now();
+        const submission = {
+            id: submissionId,
+            problemId: roomData.problemId,
+            roomId: raidCurrentRoomId,
+            participants,
+            isCorrect: null,
+            gradingStatus: 'pending',
+            submittedAt: Date.now()
+        };
+        await raidDbRef.child('classData').child(raidHandoff.classId).child('raidSubmissions').child(submissionId).set(submission);
+        await raidDbRef.child('classData').child(raidHandoff.classId).child('raidRooms').child(raidCurrentRoomId).update({ status: 'submitted', lastSubmission: submission });
+    }
+
+    function renderRaidWaitingScreen() {
+        if (!raidRoomData) return;
+        const participants = Object.values(raidRoomData.participants || {});
+        const submittedCount = participants.filter(p => p.hasSubmitted).length;
+        document.getElementById('raid-waiting-count').innerText = `${submittedCount} / ${participants.length} 人が送信済み`;
+        document.getElementById('raid-waiting-player-list').innerHTML = participants.map(p => `
+            <span class="px-3 py-1.5 rounded-full text-[12px] font-bold border ${p.hasSubmitted ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-slate-50 border-slate-200 text-slate-400'}">
+                ${p.hasSubmitted ? '✓' : '…'} ${escapeRaidHtml(p.name)}
+            </span>
+        `).join('');
+    }
+
+    function showRaidResult(submission) {
+        if (raidStrokeSyncTimer) { clearInterval(raidStrokeSyncTimer); raidStrokeSyncTimer = null; }
+        if (raidTeammatesRefreshTimer) { clearInterval(raidTeammatesRefreshTimer); raidTeammatesRefreshTimer = null; }
+        if (raidRoomRef) { raidRoomRef.off(); raidRoomRef = null; }
+        showRaidScreen('result');
+    }
+
+    function leaveRaidRoom() {
+        if (!confirm("レイドから離れますか？ここまでの記述内容は保存されたままです。")) return;
+        if (raidStrokeSyncTimer) { clearInterval(raidStrokeSyncTimer); raidStrokeSyncTimer = null; }
+        if (raidTeammatesRefreshTimer) { clearInterval(raidTeammatesRefreshTimer); raidTeammatesRefreshTimer = null; }
+        if (raidRoomRef) { raidRoomRef.off(); raidRoomRef = null; }
+        raidCurrentRoomId = null;
+        raidRoomData = null;
+        showRaidScreen('menu');
+    }
+</script>
+</body>
+</html>
